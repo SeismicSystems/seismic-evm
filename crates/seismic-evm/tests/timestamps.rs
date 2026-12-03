@@ -85,7 +85,7 @@ fn call(contract: Address, data: Bytes) -> SeismicTransaction<TxEnv> {
     TxEnv {
         caller: CALLER,
         kind: TxKind::Call(contract),
-        gas_limit: 100_000,
+        gas_limit: 200_000,
         gas_price: 7,
         data,
         ..Default::default()

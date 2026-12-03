@@ -640,6 +640,7 @@ impl FromRecoveredTx<TxSeismic> for SeismicTransaction<TxEnv> {
 mod tests {
     use super::*;
     use alloy_consensus::SignableTransaction;
+    use seismic_alloy_consensus::PqSignature;
     use alloy_eips::eip7702::Authorization;
     use alloy_primitives::{B256, U256};
 
@@ -656,9 +657,7 @@ mod tests {
             let direct = SeismicTransaction::<TxEnv>::from_recovered_tx(&tx, sender);
             assert_eq!(direct.gas_payment, gas_payment_to_env(gas_payment));
             assert!(direct.signed_read);
-            let envelope = SeismicTxEnvelope::from(tx.into_signed(
-                alloy_primitives::Signature::new(U256::from(1), U256::from(2), false),
-            ));
+            let envelope = SeismicTxEnvelope::from(tx.into_signed(PqSignature::default()));
             let recovered = SeismicTransaction::<TxEnv>::from_recovered_tx(&envelope, sender);
             let encoded = SeismicTransaction::<TxEnv>::from_encoded_tx(
                 &envelope,
@@ -671,10 +670,10 @@ mod tests {
             assert_eq!(recovered.tx_hash, *envelope.tx_hash());
             assert_eq!(encoded.tx_hash, recovered.tx_hash);
         }
-        let envelope =
-            SeismicTxEnvelope::from(TxLegacy::default().into_signed(
-                alloy_primitives::Signature::new(U256::from(1), U256::from(2), false),
-            ));
+        let envelope = SeismicTxEnvelope::from(SignableTransaction::<PqSignature>::into_signed(
+            TxLegacy::default(),
+            PqSignature::default(),
+        ));
         let env = SeismicTransaction::<TxEnv>::from_recovered_tx(&envelope, sender);
         assert_eq!(env.gas_payment, seismic_revm::GasPayment::Auto);
         assert!(!env.signed_read);
