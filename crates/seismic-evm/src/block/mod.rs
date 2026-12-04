@@ -22,7 +22,6 @@ pub use receipt_builder::SeismicAlloyReceiptBuilder;
 use revm::{database::State, Inspector};
 use std::sync::Arc;
 pub mod receipt_builder;
-use alloy_consensus::transaction::Recovered;
 use alloy_evm::{
     block::{BlockValidationError, CommitChanges, ExecutableTx},
     FromTxWithEncoded, RecoveredTx, ToTxEnv,
@@ -125,28 +124,24 @@ where
     }
 }
 
-/// Wrapper that marks a transaction as having failed calldata decryption.
-///
-/// When converted to `SeismicTransaction<TxEnv>` via [`ToTxEnv`], the resulting
-/// transaction has `decryption_failed = true`, causing the handler to skip bytecode
-/// execution. Fee settlement still applies intrinsic gas and the applicable calldata gas floor.
-struct DecryptionFailed<T>(T);
+/// Keeps the signed transaction for receipts and intrinsic gas, and passes the
+/// decryption outcome separately to bytecode execution.
+struct DecryptedTx<T>(T, Option<alloy_primitives::Bytes>);
 
-impl<T> ToTxEnv<SeismicTransaction<TxEnv>> for DecryptionFailed<T>
-where
-    T: ToTxEnv<SeismicTransaction<TxEnv>>,
-{
+impl<T: ToTxEnv<SeismicTransaction<TxEnv>>> ToTxEnv<SeismicTransaction<TxEnv>> for DecryptedTx<T> {
     fn to_tx_env(&self) -> SeismicTransaction<TxEnv> {
         let mut tx = self.0.to_tx_env();
-        tx.decryption_failed = true;
-        // Zero value so revm's validation doesn't require the sender to cover
-        // a transfer amount that will never happen (execution is skipped).
-        tx.base.value = U256::ZERO;
+        if let Some(plaintext) = &self.1 {
+            tx.wire_input = Some(core::mem::replace(&mut tx.base.data, plaintext.clone()));
+        } else {
+            tx.decryption_failed = true;
+            tx.base.value = U256::ZERO;
+        }
         tx
     }
 }
 
-impl<T, Tx> RecoveredTx<Tx> for DecryptionFailed<T>
+impl<T, Tx> RecoveredTx<Tx> for DecryptedTx<T>
 where
     T: RecoveredTx<Tx>,
 {
@@ -266,7 +261,7 @@ where
         tx: impl ExecutableTx<Self>,
         f: impl FnOnce(&ExecutionResult<<Self::Evm as Evm>::HaltReason>) -> CommitChanges,
     ) -> Result<Option<u64>, BlockExecutionError> {
-        let tx_io_sk = self.selected_keys()?.keys.tx_io.secret_key();
+        let tx_io_sk = self.selected_keys()?.keys.tx_io.secret_key().clone();
         let receipt_tx: &<R as ReceiptBuilder>::Transaction = RecoveredTx::tx(&tx);
         let current_block: u64 = self.evm().block().number.saturating_to();
         let parent_hash = self.inner.ctx.parent_hash;
@@ -284,23 +279,19 @@ where
             validate_tx_decryption_elements(receipt_tx, current_block, parent_hash, self.evm_mut())
                 .map_err(|error| error.into_block_error(tx_hash))?;
 
-            let signer = RecoveredTx::signer(&tx);
-            match receipt_tx.plaintext_copy(&tx_io_sk, *signer) {
-                Ok(plaintext_base) => {
-                    let recovered = Recovered::new_unchecked(plaintext_base, *signer);
-                    self.inner.execute_transaction_with_commit_condition(&recovered, f)?
-                }
-                Err(_) => {
-                    // Decryption failed: wrap in DecryptionFailed so the handler
-                    // skips bytecode execution and charges intrinsic gas (including
-                    // calldata cost). revm handles all gas accounting (sender debit,
-                    // coinbase credit, gas refund) natively.
-                    let recovered = Recovered::new_unchecked(receipt_tx.clone(), *signer);
-                    self.inner.execute_transaction_with_commit_condition(
-                        DecryptionFailed(&recovered),
-                        f,
-                    )?
-                }
+            if let Ok(elements) = receipt_tx.get_decryption_elements() {
+                let signer = *RecoveredTx::signer(&tx);
+                let plaintext = receipt_tx
+                    .metadata(signer)
+                    .ok()
+                    .and_then(|metadata| {
+                        elements.decrypt_request(&tx_io_sk, receipt_tx.input(), &metadata).ok()
+                    })
+                    .map(Into::into);
+                self.inner
+                    .execute_transaction_with_commit_condition(DecryptedTx(tx, plaintext), f)?
+            } else {
+                self.inner.execute_transaction_with_commit_condition(tx, f)?
             }
         };
 
@@ -439,12 +430,9 @@ where
 mod tests {
     use super::*;
     use crate::{CanonicalRotationView, PurposeKeys, RotationEntry, RotationSchedule};
-    use alloy_consensus::SignableTransaction;
+    use alloy_consensus::{transaction::Recovered, SignableTransaction};
     use alloy_evm::EvmEnv;
-    use alloy_primitives::{
-        aliases::U96, keccak256, Bytes, FlaggedStorage, Signature, TxKind, B256, U256,
-    };
-    use k256::ecdsa::{SigningKey, VerifyingKey};
+    use alloy_primitives::{aliases::U96, keccak256, Bytes, FlaggedStorage, TxKind, B256, U256};
     use revm::{
         bytecode::Bytecode,
         context::{BlockEnv, CfgEnv},
@@ -453,14 +441,16 @@ mod tests {
         state::AccountInfo,
         Database as RevmDatabase,
     };
-    use secp256k1::{rand, PublicKey, Secp256k1, SecretKey};
     use seismic_alloy_consensus::{
-        TxLegacyFields, TxSeismic, TxSeismicElements, TxSeismicMetadata,
+        address_from_public_key, PqSignature, TxLegacyFields, TxSeismic, TxSeismicElements,
+        TxSeismicMetadata,
     };
-    use seismic_crypto::Nonce;
+    use seismic_crypto::{
+        pq::{SharedSecret, SignatureScheme, TxIoKeypair, TxSignatureScheme, TxSigningKey},
+        Nonce,
+    };
     use seismic_revm::SeismicSpecId;
 
-    use alloy_consensus::transaction::Recovered;
     use alloy_primitives::Address;
     use seismic_alloy_consensus::SeismicTxEnvelope;
 
@@ -492,12 +482,11 @@ mod tests {
             [GasPayment::Auto, GasPayment::Native, GasPayment::Token(Address::repeat_byte(0x77))]
         {
             let original = TxSeismic { value: U256::from(123), gas_payment, ..Default::default() };
-            let signed =
-                original.clone().into_signed(Signature::new(U256::from(1), U256::from(2), false));
+            let signed = original.clone().into_signed(PqSignature::default());
             let envelope = SeismicTxEnvelope::from(signed);
             let hash = *envelope.tx_hash();
             let wrapper =
-                DecryptionFailed(Recovered::new_unchecked(envelope, Address::repeat_byte(0x11)));
+                DecryptedTx(Recovered::new_unchecked(envelope, Address::repeat_byte(0x11)), None);
             let env = wrapper.to_tx_env();
             let mut expected: SeismicTransaction<TxEnv> = wrapper.0.to_tx_env();
             expected.decryption_failed = true;
@@ -717,54 +706,31 @@ mod tests {
         }
     }
 
-    fn sign_seismic_tx(tx: &TxSeismic, signing_key: &SigningKey) -> Signature {
-        let _signature = signing_key
-            .clone()
-            .sign_prehash_recoverable(tx.signature_hash().as_slice())
-            .expect("Failed to sign");
-
-        let recoverid = _signature.1;
-        let _signature = _signature.0;
-
-        let signature = Signature::new(
-            U256::from_be_slice(&_signature.r().to_bytes()),
-            U256::from_be_slice(&_signature.s().to_bytes()),
-            recoverid.is_y_odd(),
-        );
-
-        signature
-    }
-
-    fn public_key_to_address(public: VerifyingKey) -> Address {
-        let hash = keccak256(&public.to_encoded_point(/* compress = */ false).as_bytes()[1..]);
-        Address::from_slice(&hash[12..])
+    fn sign_seismic_tx(tx: &TxSeismic, signing_key: &TxSigningKey) -> PqSignature {
+        PqSignature::sign(signing_key, &tx.signature_hash())
     }
 
     #[derive(Clone)]
     struct SetupTest<'a> {
         signer: Address,
-        signing_key: SigningKey,
+        signing_key: TxSigningKey,
         executor_factory: SeismicBlockExecutorFactory,
         ctx: SeismicBlockExecutionCtx<'a>,
         purpose_keys: PurposeKeys,
         keyring: Arc<PurposeKeyring>,
-        encryption_pubkey: PublicKey,
-        encryption_sk: SecretKey,
+        encapsulated_key: Bytes,
+        shared_secret: SharedSecret,
         encryption_nonce: Nonce,
         evm_factory: SeismicEvmFactory,
     }
 
     fn setup_test<'a, DB: Database>(state: &mut State<DB>) -> SetupTest<'a> {
-        let rng = &mut rand::thread_rng();
-        let signing_key = SigningKey::random(rng);
-        let pubkey = signing_key.verifying_key();
-        let signer = public_key_to_address(*pubkey);
-
-        let encryption_sk = SecretKey::new(rng);
-        let secp = Secp256k1::new();
-        let encryption_pubkey = PublicKey::from_secret_key(&secp, &encryption_sk);
+        let signing_key = TxSignatureScheme::signing_key_from_seed(&[1; 32]);
+        let signer = address_from_public_key(&TxSignatureScheme::public_key(&signing_key));
 
         let mock_keys = PurposeKeys::well_known();
+        let (encapsulated_key, shared_secret) =
+            TxSeismicElements::encapsulate(mock_keys.tx_io.public_key()).unwrap();
         let keyring = Arc::new(PurposeKeyring::single_epoch(mock_keys.clone()));
         let evm_factory = SeismicEvmFactory::new(keyring.clone());
 
@@ -783,8 +749,8 @@ mod tests {
             ommers: &[],
         };
         SetupTest {
-            encryption_pubkey,
-            encryption_sk,
+            encapsulated_key,
+            shared_secret,
             signer,
             signing_key,
             executor_factory,
@@ -821,9 +787,7 @@ mod tests {
             seismic_elements,
         };
 
-        let ciphertext = tx_metadata
-            .client_encrypt(&pt_bytes, &setup.purpose_keys.tx_io.public_key(), &setup.encryption_sk)
-            .unwrap();
+        let ciphertext = tx_metadata.client_encrypt(&pt_bytes, &setup.shared_secret).unwrap();
 
         TxSeismic {
             chain_id: tx_metadata.legacy_fields.chain_id,
@@ -841,7 +805,7 @@ mod tests {
 
     fn sample_seismic_tx<'a>(setup: &SetupTest<'a>, plaintext: &str) -> TxSeismic {
         let seismic_elements = TxSeismicElements {
-            encryption_pubkey: setup.encryption_pubkey,
+            encapsulated_key: setup.encapsulated_key.clone(),
             encryption_nonce: U96::from_be_slice(&setup.encryption_nonce.0),
             message_version: 0,
             // Must match setup_test's parent_hash (B256::ZERO)
@@ -923,7 +887,7 @@ mod tests {
             &setup,
             "historical anchor",
             TxSeismicElements {
-                encryption_pubkey: setup.encryption_pubkey,
+                encapsulated_key: setup.encapsulated_key.clone(),
                 encryption_nonce: U96::from_be_slice(&setup.encryption_nonce.0),
                 message_version: 0,
                 recent_block_hash: B256::repeat_byte(98),
@@ -1246,12 +1210,11 @@ mod tests {
             executor.apply_pre_execution_changes().unwrap();
             let keyring = setup.keyring.clone();
             std::thread::spawn(move || {
-                let sk = SecretKey::from_byte_array(&[42; 32]).unwrap();
                 keyring
                     .insert_epoch(
                         1,
                         PurposeKeys {
-                            tx_io: secp256k1::Keypair::from_secret_key(&Secp256k1::new(), &sk),
+                            tx_io: TxIoKeypair::from_seed(&[42; 64]),
                             rng_ikm: seismic_crypto::RngIkm::from_bytes([42; 64]),
                         },
                     )
@@ -1324,9 +1287,13 @@ mod tests {
 
         let plaintext = "hello world";
         let tx_seismic = sample_seismic_tx(&setup, plaintext);
+        // The destination has no code. The Prague floor on signed ciphertext must match
+        // the receipt even though execution sees the shorter decrypted input.
+        let tokens: u64 = tx_seismic.input.iter().map(|b| if *b == 0 { 1 } else { 4 }).sum();
+        let expected = 21_000 + 10 * tokens + seismic_revm::handler::TX_SIGNATURE_GAS;
         let tx_envelope = get_tx_envelope(&setup, tx_seismic);
         let recovered = Recovered::new_unchecked(&tx_envelope, setup.signer);
-        executor.execute_transaction(recovered).unwrap();
+        assert_eq!(executor.execute_transaction(recovered).unwrap(), expected);
     }
 
     /// A Seismic tx whose freshness window has passed must surface as a *validation* error
@@ -1349,7 +1316,7 @@ mod tests {
         executor.apply_pre_execution_changes().unwrap();
 
         let elements = TxSeismicElements {
-            encryption_pubkey: setup.encryption_pubkey,
+            encapsulated_key: setup.encapsulated_key.clone(),
             encryption_nonce: U96::from_be_slice(&setup.encryption_nonce.0),
             message_version: 0,
             // Matches setup_test's parent_hash, so only the expiry check fails.
@@ -1390,9 +1357,9 @@ mod tests {
         let plaintext = "hello world";
         let mut tx_seismic = sample_seismic_tx(&setup, plaintext);
 
-        let rng = &mut rand::thread_rng();
-        let wrong_pubkey = PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::new(rng));
-        tx_seismic.seismic_elements.encryption_pubkey = wrong_pubkey;
+        // A fresh encapsulation carries a secret other than the one the calldata was sealed with.
+        tx_seismic.seismic_elements.encapsulated_key =
+            TxSeismicElements::encapsulate(setup.purpose_keys.tx_io.public_key()).unwrap().0;
         let tx_envelope = get_tx_envelope(&setup, tx_seismic);
         let recovered = Recovered::new_unchecked(&tx_envelope, setup.signer);
 
@@ -1422,9 +1389,9 @@ mod tests {
 
         let plaintext = "hello world";
         let mut tx_seismic = sample_seismic_tx(&setup, plaintext);
-        let rng = &mut rand::thread_rng();
-        let wrong_pubkey = PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::new(rng));
-        tx_seismic.seismic_elements.encryption_pubkey = wrong_pubkey;
+        // A fresh encapsulation carries a secret other than the one the calldata was sealed with.
+        tx_seismic.seismic_elements.encapsulated_key =
+            TxSeismicElements::encapsulate(setup.purpose_keys.tx_io.public_key()).unwrap().0;
 
         let tx_envelope = get_tx_envelope(&setup, tx_seismic);
         let recovered = Recovered::new_unchecked(&tx_envelope, setup.signer);
@@ -1454,9 +1421,9 @@ mod tests {
 
         // First: a bad decryption tx
         let mut bad_tx = sample_seismic_tx(&setup, "bad-decrypt");
-        let rng = &mut rand::thread_rng();
-        let wrong_pubkey = PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::new(rng));
-        bad_tx.seismic_elements.encryption_pubkey = wrong_pubkey;
+        // A fresh encapsulation carries a secret other than the one the calldata was sealed with.
+        bad_tx.seismic_elements.encapsulated_key =
+            TxSeismicElements::encapsulate(setup.purpose_keys.tx_io.public_key()).unwrap().0;
         let bad_envelope = get_tx_envelope(&setup, bad_tx);
         let bad_recovered = Recovered::new_unchecked(&bad_envelope, setup.signer);
         executor.execute_transaction(bad_recovered).expect("bad decrypt should be handled");
@@ -1496,7 +1463,7 @@ mod tests {
 
         let plaintext = "hello world";
         let seismic_elements = TxSeismicElements {
-            encryption_pubkey: setup.encryption_pubkey,
+            encapsulated_key: setup.encapsulated_key.clone(),
             encryption_nonce: U96::from_be_slice(&setup.encryption_nonce.0),
             message_version: 0,
             recent_block_hash: B256::ZERO,
@@ -1531,7 +1498,7 @@ mod tests {
 
         let plaintext = "hello world";
         let seismic_elements = TxSeismicElements {
-            encryption_pubkey: setup.encryption_pubkey,
+            encapsulated_key: setup.encapsulated_key.clone(),
             encryption_nonce: U96::from_be_slice(&setup.encryption_nonce.0),
             message_version: 0,
             recent_block_hash: B256::ZERO,
@@ -1586,9 +1553,7 @@ mod tests {
         let setup = setup_test(&mut state);
 
         // Epoch 1 (a fresh, valid keypair) activates at block 100.
-        let rng = &mut rand::thread_rng();
-        let epoch1_sk = SecretKey::new(rng);
-        let epoch1_tx_io = secp256k1::Keypair::from_secret_key(&Secp256k1::new(), &epoch1_sk);
+        let epoch1_tx_io = TxIoKeypair::from_seed(&[1; 64]);
         setup
             .keyring
             .insert_epoch(
@@ -1641,7 +1606,7 @@ mod tests {
 
         let plaintext = "hello world";
         let seismic_elements = TxSeismicElements {
-            encryption_pubkey: setup.encryption_pubkey,
+            encapsulated_key: setup.encapsulated_key.clone(),
             encryption_nonce: U96::from_be_slice(&setup.encryption_nonce.0),
             message_version: 0,
             recent_block_hash: B256::from_slice(&[0xAB; 32]), // Doesn't match parent_hash
@@ -1676,7 +1641,7 @@ mod tests {
 
         let plaintext = "hello world";
         let seismic_elements = TxSeismicElements {
-            encryption_pubkey: setup.encryption_pubkey,
+            encapsulated_key: setup.encapsulated_key.clone(),
             encryption_nonce: U96::from_be_slice(&setup.encryption_nonce.0),
             message_version: 0,
             recent_block_hash: B256::ZERO,
@@ -1731,6 +1696,7 @@ mod tests {
                 },
                 tx_hash: Default::default(),
                 decryption_failed: false,
+                wire_input: None,
                 signed_read,
                 gas_payment: seismic_revm::GasPayment::Auto,
             };

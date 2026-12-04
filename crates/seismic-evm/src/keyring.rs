@@ -488,7 +488,7 @@ impl PurposeKeyring {
 mod tests {
     use super::*;
     use alloy_primitives::U256;
-    use secp256k1::{Secp256k1, SecretKey};
+    use seismic_crypto::pq::TxIoKeypair;
 
     #[test]
     fn simulation_shares_only_material_and_cannot_request_fetches() {
@@ -539,8 +539,7 @@ mod tests {
     }
 
     fn test_keys(seed: u8) -> PurposeKeys {
-        let sk = SecretKey::from_byte_array(&[seed; 32]).unwrap();
-        let tx_io = secp256k1::Keypair::from_secret_key(&Secp256k1::new(), &sk);
+        let tx_io = TxIoKeypair::from_seed(&[seed; 64]);
         PurposeKeys { tx_io, rng_ikm: seismic_crypto::RngIkm::from_bytes([seed; 64]) }
     }
 
