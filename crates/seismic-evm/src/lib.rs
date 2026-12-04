@@ -277,6 +277,7 @@ where
             },
             tx_hash: Default::default(),
             decryption_failed: false,
+            wire_input: None,
             signed_read: false,
             gas_payment: seismic_revm::GasPayment::Auto,
         };

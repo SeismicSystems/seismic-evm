@@ -621,7 +621,7 @@ impl FromRecoveredTx<SeismicTxEnvelope> for SeismicTransaction<TxEnv> {
             }
             _ => (seismic_revm::GasPayment::Auto, false),
         };
-        Self { base, tx_hash, decryption_failed: false, signed_read, gas_payment }
+        Self { base, tx_hash, decryption_failed: false, wire_input: None, signed_read, gas_payment }
     }
 }
 
@@ -640,9 +640,9 @@ impl FromRecoveredTx<TxSeismic> for SeismicTransaction<TxEnv> {
 mod tests {
     use super::*;
     use alloy_consensus::SignableTransaction;
-    use seismic_alloy_consensus::PqSignature;
     use alloy_eips::eip7702::Authorization;
     use alloy_primitives::{B256, U256};
+    use seismic_alloy_consensus::PqSignature;
 
     #[test]
     fn all_seismic_conversion_routes_preserve_payment_and_signed_read() {
