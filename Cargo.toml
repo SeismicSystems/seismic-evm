@@ -5,7 +5,7 @@ resolver = "2"
 [workspace.package]
 version = "0.20.1"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.95"
 authors = ["Alloy Contributors"]
 license = "MIT OR Apache-2.0"
 homepage = "https://github.com/alloy-rs/alloy-evm"
@@ -72,7 +72,7 @@ serde_json = "1"
 
 [patch.crates-io]
 # enclave
-seismic-crypto = { git = "https://github.com/SeismicSystems/enclave.git", rev = "5089ffcf58590828a5a7831c1873b5edef67c8ce" }
+seismic-crypto = { git = "https://github.com/SeismicSystems/enclave.git", rev = "9206f16477d7f68abfc1854dc12691e7b9044d17" }
 
 # alloy-core
 alloy-dyn-abi = { git = "https://github.com/SeismicSystems/seismic-alloy-core.git", rev = "994f7b3fbc4582c2e06a00d03c7f3fe476b1b7c7" }

@@ -47,10 +47,10 @@ pub use secp256k1;
 /// [`PurposeKeyring`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct PurposeKeys {
-    /// The network's tx-io keypair: wallets ECDH against the public half to
+    /// The network's tx-io keypair: wallets encapsulate to the public half to
     /// encrypt calldata, the node decrypts with the secret half. Held as one
     /// keypair so a mismatched pair is unrepresentable.
-    pub tx_io: secp256k1::Keypair,
+    pub tx_io: seismic_crypto::pq::TxIoKeypair,
     /// HKDF ikm seeding the RNG precompile. Opaque key material: the
     /// precompile feeds it to HKDF on every call and never interprets it.
     pub rng_ikm: seismic_crypto::RngIkm,
@@ -66,7 +66,7 @@ impl PurposeKeys {
     /// value it gets when that decision is the well-known keys.
     pub fn well_known() -> Self {
         Self {
-            tx_io: seismic_crypto::well_known_tx_io_keypair(),
+            tx_io: seismic_crypto::pq::TxIoKeypair::well_known(),
             rng_ikm: seismic_crypto::well_known_rng_ikm(),
         }
     }
@@ -277,8 +277,10 @@ where
             },
             tx_hash: Default::default(),
             decryption_failed: false,
+            wire_input: None,
             signed_read: false,
             gas_payment: seismic_revm::GasPayment::Auto,
+            signature_gas: 0,
         };
 
         let mut gas_limit = tx.base.gas_limit;
