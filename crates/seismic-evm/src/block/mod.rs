@@ -22,7 +22,6 @@ pub use receipt_builder::SeismicAlloyReceiptBuilder;
 use revm::{database::State, Inspector};
 use std::sync::Arc;
 pub mod receipt_builder;
-use alloy_consensus::transaction::Recovered;
 use alloy_evm::{
     block::{BlockValidationError, CommitChanges, ExecutableTx},
     FromTxWithEncoded, RecoveredTx, ToTxEnv,
@@ -125,28 +124,24 @@ where
     }
 }
 
-/// Wrapper that marks a transaction as having failed calldata decryption.
-///
-/// When converted to `SeismicTransaction<TxEnv>` via [`ToTxEnv`], the resulting
-/// transaction has `decryption_failed = true`, causing the handler to skip bytecode
-/// execution. Fee settlement still applies intrinsic gas and the applicable calldata gas floor.
-struct DecryptionFailed<T>(T);
+/// Keeps the signed transaction for receipts and intrinsic gas, and passes the
+/// decryption outcome separately to bytecode execution.
+struct DecryptedTx<T>(T, Option<alloy_primitives::Bytes>);
 
-impl<T> ToTxEnv<SeismicTransaction<TxEnv>> for DecryptionFailed<T>
-where
-    T: ToTxEnv<SeismicTransaction<TxEnv>>,
-{
+impl<T: ToTxEnv<SeismicTransaction<TxEnv>>> ToTxEnv<SeismicTransaction<TxEnv>> for DecryptedTx<T> {
     fn to_tx_env(&self) -> SeismicTransaction<TxEnv> {
         let mut tx = self.0.to_tx_env();
-        tx.decryption_failed = true;
-        // Zero value so revm's validation doesn't require the sender to cover
-        // a transfer amount that will never happen (execution is skipped).
-        tx.base.value = U256::ZERO;
+        if let Some(plaintext) = &self.1 {
+            tx.wire_input = Some(core::mem::replace(&mut tx.base.data, plaintext.clone()));
+        } else {
+            tx.decryption_failed = true;
+            tx.base.value = U256::ZERO;
+        }
         tx
     }
 }
 
-impl<T, Tx> RecoveredTx<Tx> for DecryptionFailed<T>
+impl<T, Tx> RecoveredTx<Tx> for DecryptedTx<T>
 where
     T: RecoveredTx<Tx>,
 {
@@ -284,23 +279,19 @@ where
             validate_tx_decryption_elements(receipt_tx, current_block, parent_hash, self.evm_mut())
                 .map_err(|error| error.into_block_error(tx_hash))?;
 
-            let signer = RecoveredTx::signer(&tx);
-            match receipt_tx.plaintext_copy(&tx_io_sk, *signer) {
-                Ok(plaintext_base) => {
-                    let recovered = Recovered::new_unchecked(plaintext_base, *signer);
-                    self.inner.execute_transaction_with_commit_condition(&recovered, f)?
-                }
-                Err(_) => {
-                    // Decryption failed: wrap in DecryptionFailed so the handler
-                    // skips bytecode execution and charges intrinsic gas (including
-                    // calldata cost). revm handles all gas accounting (sender debit,
-                    // coinbase credit, gas refund) natively.
-                    let recovered = Recovered::new_unchecked(receipt_tx.clone(), *signer);
-                    self.inner.execute_transaction_with_commit_condition(
-                        DecryptionFailed(&recovered),
-                        f,
-                    )?
-                }
+            if let Ok(elements) = receipt_tx.get_decryption_elements() {
+                let signer = *RecoveredTx::signer(&tx);
+                let plaintext = receipt_tx
+                    .metadata(signer)
+                    .ok()
+                    .and_then(|metadata| {
+                        elements.decrypt_request(&tx_io_sk, receipt_tx.input(), &metadata).ok()
+                    })
+                    .map(Into::into);
+                self.inner
+                    .execute_transaction_with_commit_condition(DecryptedTx(tx, plaintext), f)?
+            } else {
+                self.inner.execute_transaction_with_commit_condition(tx, f)?
             }
         };
 
@@ -440,7 +431,8 @@ mod tests {
     use super::*;
     use crate::{CanonicalRotationView, PurposeKeys, RotationEntry, RotationSchedule};
     use alloy_consensus::{
-        SignableTransaction, TxEip1559, TxEip2930, TxEip4844, TxEip7702, TxLegacy,
+        transaction::Recovered, SignableTransaction, TxEip1559, TxEip2930, TxEip4844, TxEip7702,
+        TxLegacy,
     };
     use alloy_evm::EvmEnv;
     use alloy_primitives::{
@@ -465,7 +457,6 @@ mod tests {
     };
     use seismic_revm::SeismicSpecId;
 
-    use alloy_consensus::transaction::Recovered;
     use alloy_primitives::Address;
     use seismic_alloy_consensus::SeismicTxEnvelope;
 
@@ -502,15 +493,19 @@ mod tests {
                 GasPayment::Native,
                 GasPayment::Token(Address::repeat_byte(0x77)),
             ] {
-                let original =
-                    TxSeismic { value: U256::from(123), gas_payment, ..Default::default() };
+                let original = TxSeismic {
+                    value: U256::from(123),
+                    gas_payment,
+                    input: Bytes::from_static(b"signed-wire-ciphertext"),
+                    ..Default::default()
+                };
                 let signed = original.clone().into_signed(sig.clone());
                 let envelope = SeismicTxEnvelope::from(signed);
                 let hash = *envelope.tx_hash();
-                let wrapper = DecryptionFailed(Recovered::new_unchecked(
-                    envelope,
-                    Address::repeat_byte(0x11),
-                ));
+                let wrapper = DecryptedTx(
+                    Recovered::new_unchecked(envelope.clone(), Address::repeat_byte(0x11)),
+                    None,
+                );
                 let env = wrapper.to_tx_env();
                 let mut expected: SeismicTransaction<TxEnv> = wrapper.0.to_tx_env();
                 expected.decryption_failed = true;
@@ -518,6 +513,7 @@ mod tests {
                 assert_eq!(env, expected, "only execution value and the failure flag may change");
                 assert!(env.decryption_failed);
                 assert_eq!(env.base.value, U256::ZERO);
+                assert_eq!(env.wire_input, None);
                 assert_eq!(env.signature_gas, expected_sig_gas);
                 assert_eq!(env.gas_payment, alloy_evm::tx::gas_payment_to_env(gas_payment));
                 assert_eq!(env.tx_hash, hash);
@@ -530,6 +526,26 @@ mod tests {
                     &original,
                     "signed value, selector, and all metadata remain unchanged"
                 );
+
+                // Successful decryption swaps base.data to plaintext while keeping wire_input
+                // and preserving signature_gas, gas_payment, and tx_hash.
+                let decrypted_wrapper = DecryptedTx(
+                    Recovered::new_unchecked(envelope, Address::repeat_byte(0x11)),
+                    Some(Bytes::from_static(b"plain")),
+                );
+                let decrypted_env = decrypted_wrapper.to_tx_env();
+                assert!(!decrypted_env.decryption_failed);
+                assert_eq!(decrypted_env.base.data, Bytes::from_static(b"plain"));
+                assert_eq!(
+                    decrypted_env.wire_input,
+                    Some(Bytes::from_static(b"signed-wire-ciphertext"))
+                );
+                assert_eq!(decrypted_env.signature_gas, expected_sig_gas);
+                assert_eq!(
+                    decrypted_env.gas_payment,
+                    alloy_evm::tx::gas_payment_to_env(gas_payment)
+                );
+                assert_eq!(decrypted_env.tx_hash, hash);
             }
         }
     }
@@ -1364,9 +1380,13 @@ mod tests {
 
         let plaintext = "hello world";
         let tx_seismic = sample_seismic_tx(&setup, plaintext);
+        // The destination has no code. The Prague floor on signed ciphertext must match
+        // the receipt even though execution sees the shorter decrypted input.
+        let tokens: u64 = tx_seismic.input.iter().map(|b| if *b == 0 { 1 } else { 4 }).sum();
+        let expected = 21_000 + 10 * tokens + ML_DSA_65_SIGNATURE_GAS;
         let tx_envelope = get_tx_envelope(&setup, tx_seismic);
         let recovered = Recovered::new_unchecked(&tx_envelope, setup.signer);
-        executor.execute_transaction(recovered).unwrap();
+        assert_eq!(executor.execute_transaction(recovered).unwrap(), expected);
     }
 
     /// A Seismic tx whose freshness window has passed must surface as a *validation* error
@@ -2003,10 +2023,14 @@ mod tests {
         };
         seismic_ecdsa.nonce = 5;
         seismic_ecdsa.input = meta.client_encrypt(&pt_bytes, &setup.shared_secret).unwrap();
+        let ecdsa_tokens: u64 =
+            seismic_ecdsa.input.iter().map(|b| if *b == 0 { 1 } else { 4 }).sum();
+        let expected_ecdsa_4a = 21_000 + 10 * ecdsa_tokens;
         let ecdsa_4a_env = get_ecdsa_tx_envelope(&setup, seismic_ecdsa);
         let gas_ecdsa_4a = executor
             .execute_transaction(Recovered::new_unchecked(&ecdsa_4a_env, setup.ecdsa_signer))
             .unwrap();
+        assert_eq!(gas_ecdsa_4a, expected_ecdsa_4a);
 
         // 9. ML-DSA-65 Seismic (0x4A) encrypted tx executes with signature_gas == 84,176
         let mut seismic_pq = sample_seismic_tx_with_sender_and_elements(
@@ -2027,11 +2051,99 @@ mod tests {
         };
         seismic_pq.nonce = 2;
         seismic_pq.input = meta_pq.client_encrypt(&pt_bytes, &setup.shared_secret).unwrap();
+        let pq_tokens: u64 = seismic_pq.input.iter().map(|b| if *b == 0 { 1 } else { 4 }).sum();
+        let expected_pq_4a = 21_000 + 10 * pq_tokens + ML_DSA_65_SIGNATURE_GAS;
         let pq_4a_env = get_tx_envelope(&setup, seismic_pq);
         let gas_pq_4a = executor
             .execute_transaction(Recovered::new_unchecked(&pq_4a_env, setup.signer))
             .unwrap();
+        assert_eq!(gas_pq_4a, expected_pq_4a);
+    }
 
-        assert_eq!(gas_pq_4a - gas_ecdsa_4a, ML_DSA_65_SIGNATURE_GAS);
+    #[test]
+    fn test_wire_calldata_metering_with_decrypted_contract_execution_both_signatures() {
+        // Contract echoes its full calldata: CALLDATASIZE PUSH0 PUSH0 CALLDATACOPY CALLDATASIZE
+        // PUSH0 RETURN
+        let echo_code = Bytecode::new_legacy(alloy_primitives::bytes!("365f5f37365ff3"));
+        let contract = Address::repeat_byte(0x42);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            contract,
+            AccountInfo {
+                code_hash: echo_code.hash_slow(),
+                code: Some(echo_code),
+                nonce: 1,
+                ..Default::default()
+            },
+        );
+        let mut state = StateBuilder::new_with_database(db).build();
+        let setup = setup_test(&mut state);
+        let mut cfg = CfgEnv::new_with_spec(SeismicSpecId::MERCURY);
+        cfg.chain_id = 5124;
+        let evm =
+            setup.evm_factory.create_evm(&mut state, EvmEnv::new(cfg, BlockEnv::default().into()));
+        let mut executor = setup.executor_factory.create_executor(evm, setup.ctx.clone());
+        executor.apply_pre_execution_changes().unwrap();
+
+        let plaintext = Bytes::from_static(b"short");
+        let elements = TxSeismicElements {
+            encapsulated_key: setup.encapsulated_key.clone(),
+            encryption_nonce: U96::from_be_slice(&setup.encryption_nonce.0),
+            message_version: 0,
+            recent_block_hash: B256::ZERO,
+            expires_at_block: 1_000_000,
+            signed_read: false,
+        };
+
+        // Helper to build a 0x4A call to `contract` and check both echoed plaintext and
+        // Prague floor gas metered on signed ciphertext + per-signature gas.
+        for (is_pq, signer) in [(false, setup.ecdsa_signer), (true, setup.signer)] {
+            let meta = TxSeismicMetadata {
+                sender: signer,
+                legacy_fields: TxLegacyFields {
+                    chain_id: 5124,
+                    nonce: 0,
+                    to: TxKind::Call(contract),
+                    value: U256::ZERO,
+                },
+                seismic_elements: elements.clone(),
+            };
+            let ciphertext = meta.client_encrypt(&plaintext, &setup.shared_secret).unwrap();
+            // Ciphertext includes AES-GCM 16-byte tag, so it is strictly longer than plaintext.
+            assert!(ciphertext.len() > plaintext.len());
+            let tokens: u64 = ciphertext.iter().map(|b| if *b == 0 { 1 } else { 4 }).sum();
+            let expected_sig_gas = if is_pq { ML_DSA_65_SIGNATURE_GAS } else { 0 };
+            let expected_floor_gas = 21_000 + 10 * tokens + expected_sig_gas;
+
+            let tx = TxSeismic {
+                chain_id: 5124,
+                nonce: 0,
+                gas_price: 1_000_000_000,
+                gas_limit: 1_000_000,
+                gas_payment: seismic_alloy_consensus::GasPayment::Auto,
+                to: TxKind::Call(contract),
+                value: U256::ZERO,
+                input: ciphertext,
+                seismic_elements: elements.clone(),
+                authorization_list: vec![],
+            };
+            let envelope =
+                if is_pq { get_tx_envelope(&setup, tx) } else { get_ecdsa_tx_envelope(&setup, tx) };
+            let mut returned = Bytes::new();
+            let gas_used = executor
+                .execute_transaction_with_result_closure(
+                    Recovered::new_unchecked(&envelope, signer),
+                    |result| {
+                        assert!(result.is_success(), "echo contract must succeed: {result:?}");
+                        returned = result.output().cloned().unwrap_or_default();
+                    },
+                )
+                .unwrap();
+            assert_eq!(returned, plaintext, "contract must receive decrypted plaintext");
+            assert_eq!(
+                gas_used, expected_floor_gas,
+                "gas must be metered on signed wire ciphertext + signature_gas (is_pq={is_pq})"
+            );
+        }
     }
 }
