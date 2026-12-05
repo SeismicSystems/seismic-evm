@@ -84,9 +84,9 @@ alloy-sol-types = { git = "https://github.com/SeismicSystems/seismic-alloy-core.
 alloy-sol-type-parser = { git = "https://github.com/SeismicSystems/seismic-alloy-core.git", rev = "994f7b3fbc4582c2e06a00d03c7f3fe476b1b7c7" }
 
 # alloy
-seismic-alloy-consensus = { git = "https://github.com/SeismicSystems/seismic-alloy.git", rev = "1cba9e5ed3195e3b4dd40551c22004ddd8f1fbff" }
+seismic-alloy-consensus = { git = "https://github.com/SeismicSystems/seismic-alloy.git", rev = "d9073b6b517cb49eba695587a4d20c797436327e" }
 
 # revm
-revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "24c0724aa2f8d47ca32d510232c6b65cfdf6f5df" }
-op-revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "24c0724aa2f8d47ca32d510232c6b65cfdf6f5df" }
-seismic-revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "24c0724aa2f8d47ca32d510232c6b65cfdf6f5df" }
+revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "f48b2e0e4cef1220e79bdf158c4aa0789bb53778" }
+op-revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "f48b2e0e4cef1220e79bdf158c4aa0789bb53778" }
+seismic-revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "f48b2e0e4cef1220e79bdf158c4aa0789bb53778" }
