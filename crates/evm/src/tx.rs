@@ -18,6 +18,13 @@ use revm::{context::TxEnv, context_interface::either::Either};
 use seismic_alloy_consensus::{SeismicTxEnvelope, TxSeismic, SEISMIC_TX_TYPE_ID};
 use seismic_revm::SeismicTransaction;
 
+// The envelope conversions below price signatures with seismic-alloy's constant while the txpool
+// and the handler use seismic-revm's: fail the build if the two definitions ever diverge.
+const _: () = assert!(
+    seismic_alloy_consensus::ML_DSA_65_SIGNATURE_GAS
+        == seismic_revm::handler::ML_DSA_65_SIGNATURE_GAS
+);
+
 /// Preserve the authenticated consensus payment choice in the execution environment.
 pub const fn gas_payment_to_env(
     payment: seismic_alloy_consensus::GasPayment,
@@ -634,6 +641,11 @@ impl FromRecoveredTx<SeismicTxEnvelope> for SeismicTransaction<TxEnv> {
     }
 }
 
+/// Converts a bare, unsigned [`TxSeismic`] body.
+///
+/// No signature is available at this level, so `signature_gas` is `0` (the transaction is priced
+/// as ECDSA even if it was signed with ML-DSA-65) and `tx_hash` is zero. Signed transactions must
+/// go through the [`SeismicTxEnvelope`] conversions, which populate both.
 impl FromRecoveredTx<TxSeismic> for SeismicTransaction<TxEnv> {
     fn from_recovered_tx(tx: &TxSeismic, sender: Address) -> Self {
         Self {
