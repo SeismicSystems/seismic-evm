@@ -261,7 +261,7 @@ where
         tx: impl ExecutableTx<Self>,
         f: impl FnOnce(&ExecutionResult<<Self::Evm as Evm>::HaltReason>) -> CommitChanges,
     ) -> Result<Option<u64>, BlockExecutionError> {
-        let tx_io_sk = self.selected_keys()?.keys.tx_io.secret_key().clone();
+        self.selected_keys()?;
         let receipt_tx: &<R as ReceiptBuilder>::Transaction = RecoveredTx::tx(&tx);
         let current_block: u64 = self.evm().block().number.saturating_to();
         let parent_hash = self.inner.ctx.parent_hash;
@@ -280,12 +280,13 @@ where
                 .map_err(|error| error.into_block_error(tx_hash))?;
 
             if let Ok(elements) = receipt_tx.get_decryption_elements() {
+                let tx_io_sk = self.selected_keys()?.keys.tx_io.secret_key();
                 let signer = *RecoveredTx::signer(&tx);
                 let plaintext = receipt_tx
                     .metadata(signer)
                     .ok()
                     .and_then(|metadata| {
-                        elements.decrypt_request(&tx_io_sk, receipt_tx.input(), &metadata).ok()
+                        elements.decrypt_request(tx_io_sk, receipt_tx.input(), &metadata).ok()
                     })
                     .map(Into::into);
                 self.inner
