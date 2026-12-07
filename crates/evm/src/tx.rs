@@ -18,6 +18,13 @@ use revm::{context::TxEnv, context_interface::either::Either};
 use seismic_alloy_consensus::{SeismicTxEnvelope, TxSeismic, SEISMIC_TX_TYPE_ID};
 use seismic_revm::SeismicTransaction;
 
+// The envelope conversions below price signatures with seismic-alloy's constant while the txpool
+// and the handler use seismic-revm's: fail the build if the two definitions ever diverge.
+const _: () = assert!(
+    seismic_alloy_consensus::ML_DSA_65_SIGNATURE_GAS
+        == seismic_revm::handler::ML_DSA_65_SIGNATURE_GAS
+);
+
 /// Preserve the authenticated consensus payment choice in the execution environment.
 pub const fn gas_payment_to_env(
     payment: seismic_alloy_consensus::GasPayment,
@@ -621,10 +628,24 @@ impl FromRecoveredTx<SeismicTxEnvelope> for SeismicTransaction<TxEnv> {
             }
             _ => (seismic_revm::GasPayment::Auto, false),
         };
-        Self { base, tx_hash, decryption_failed: false, signed_read, gas_payment }
+        let signature_gas = tx.signature().intrinsic_gas();
+        Self {
+            base,
+            tx_hash,
+            decryption_failed: false,
+            wire_input: None,
+            signed_read,
+            gas_payment,
+            signature_gas,
+        }
     }
 }
 
+/// Converts a bare, unsigned [`TxSeismic`] body.
+///
+/// No signature is available at this level, so `signature_gas` is `0` (the transaction is priced
+/// as ECDSA even if it was signed with ML-DSA-65) and `tx_hash` is zero. Signed transactions must
+/// go through the [`SeismicTxEnvelope`] conversions, which populate both.
 impl FromRecoveredTx<TxSeismic> for SeismicTransaction<TxEnv> {
     fn from_recovered_tx(tx: &TxSeismic, sender: Address) -> Self {
         Self {
@@ -639,45 +660,75 @@ impl FromRecoveredTx<TxSeismic> for SeismicTransaction<TxEnv> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::SignableTransaction;
+    use alloy_consensus::{SignableTransaction, TxEip1559, TxEip2930, TxEip4844, TxEip7702};
     use alloy_eips::eip7702::Authorization;
-    use alloy_primitives::{B256, U256};
+    use alloy_primitives::{Signature, B256, U256};
+    use seismic_alloy_consensus::{PqSignature, SeismicSignature, ML_DSA_65_SIGNATURE_GAS};
 
     #[test]
     fn all_seismic_conversion_routes_preserve_payment_and_signed_read() {
         use alloy_eips::Encodable2718;
         use seismic_alloy_consensus::GasPayment;
         let sender = Address::repeat_byte(0x11);
-        for gas_payment in
-            [GasPayment::Auto, GasPayment::Native, GasPayment::Token(Address::repeat_byte(0x77))]
+        let ecdsa_sig =
+            SeismicSignature::Ecdsa(Signature::new(U256::from(1), U256::from(2), false));
+        let pq_sig = SeismicSignature::MlDsa65(PqSignature::default());
+        for (sig, expected_sig_gas) in
+            [(ecdsa_sig.clone(), 0u64), (pq_sig.clone(), ML_DSA_65_SIGNATURE_GAS)]
         {
-            let mut tx = TxSeismic { gas_payment, ..Default::default() };
-            tx.seismic_elements.signed_read = true;
-            let direct = SeismicTransaction::<TxEnv>::from_recovered_tx(&tx, sender);
-            assert_eq!(direct.gas_payment, gas_payment_to_env(gas_payment));
-            assert!(direct.signed_read);
-            let envelope = SeismicTxEnvelope::from(tx.into_signed(
-                alloy_primitives::Signature::new(U256::from(1), U256::from(2), false),
-            ));
-            let recovered = SeismicTransaction::<TxEnv>::from_recovered_tx(&envelope, sender);
-            let encoded = SeismicTransaction::<TxEnv>::from_encoded_tx(
-                &envelope,
-                sender,
-                envelope.encoded_2718().into(),
-            );
-            assert_eq!(recovered.gas_payment, direct.gas_payment);
-            assert_eq!(encoded.gas_payment, direct.gas_payment);
-            assert!(recovered.signed_read && encoded.signed_read);
-            assert_eq!(recovered.tx_hash, *envelope.tx_hash());
-            assert_eq!(encoded.tx_hash, recovered.tx_hash);
+            for gas_payment in [
+                GasPayment::Auto,
+                GasPayment::Native,
+                GasPayment::Token(Address::repeat_byte(0x77)),
+            ] {
+                let mut tx = TxSeismic { gas_payment, ..Default::default() };
+                tx.seismic_elements.signed_read = true;
+                let direct = SeismicTransaction::<TxEnv>::from_recovered_tx(&tx, sender);
+                assert_eq!(direct.gas_payment, gas_payment_to_env(gas_payment));
+                assert!(direct.signed_read);
+                assert_eq!(direct.signature_gas, 0);
+                let envelope = SeismicTxEnvelope::from(tx.into_signed(sig.clone()));
+                let recovered = SeismicTransaction::<TxEnv>::from_recovered_tx(&envelope, sender);
+                let encoded = SeismicTransaction::<TxEnv>::from_encoded_tx(
+                    &envelope,
+                    sender,
+                    envelope.encoded_2718().into(),
+                );
+                assert_eq!(recovered.gas_payment, direct.gas_payment);
+                assert_eq!(encoded.gas_payment, direct.gas_payment);
+                assert!(recovered.signed_read && encoded.signed_read);
+                assert_eq!(recovered.signature_gas, expected_sig_gas);
+                assert_eq!(encoded.signature_gas, expected_sig_gas);
+                assert_eq!(recovered.tx_hash, *envelope.tx_hash());
+                assert_eq!(encoded.tx_hash, recovered.tx_hash);
+            }
         }
-        let envelope =
-            SeismicTxEnvelope::from(TxLegacy::default().into_signed(
-                alloy_primitives::Signature::new(U256::from(1), U256::from(2), false),
-            ));
-        let env = SeismicTransaction::<TxEnv>::from_recovered_tx(&envelope, sender);
-        assert_eq!(env.gas_payment, seismic_revm::GasPayment::Auto);
-        assert!(!env.signed_read);
+        let raw_ecdsa = Signature::new(U256::from(1), U256::from(2), false);
+        // All 6 ECDSA transaction types carry signature_gas == 0.
+        let ecdsa_envelopes = [
+            SeismicTxEnvelope::from(TxLegacy::default().into_signed(raw_ecdsa)),
+            SeismicTxEnvelope::from(TxEip2930::default().into_signed(ecdsa_sig.clone())),
+            SeismicTxEnvelope::from(TxEip1559::default().into_signed(ecdsa_sig.clone())),
+            SeismicTxEnvelope::from(TxEip4844::default().into_signed(raw_ecdsa)),
+            SeismicTxEnvelope::from(TxEip7702::default().into_signed(raw_ecdsa)),
+            SeismicTxEnvelope::from(TxSeismic::default().into_signed(ecdsa_sig)),
+        ];
+        for envelope in ecdsa_envelopes {
+            let env = SeismicTransaction::<TxEnv>::from_recovered_tx(&envelope, sender);
+            assert_eq!(env.gas_payment, seismic_revm::GasPayment::Auto);
+            assert!(!env.signed_read);
+            assert_eq!(env.signature_gas, 0);
+        }
+        // All 3 PQ-capable transaction types carry signature_gas == ML_DSA_65_SIGNATURE_GAS.
+        let pq_envelopes = [
+            SeismicTxEnvelope::from(TxEip2930::default().into_signed(pq_sig.clone())),
+            SeismicTxEnvelope::from(TxEip1559::default().into_signed(pq_sig.clone())),
+            SeismicTxEnvelope::from(TxSeismic::default().into_signed(pq_sig)),
+        ];
+        for envelope in pq_envelopes {
+            let env = SeismicTransaction::<TxEnv>::from_recovered_tx(&envelope, sender);
+            assert_eq!(env.signature_gas, ML_DSA_65_SIGNATURE_GAS);
+        }
     }
 
     #[test]
