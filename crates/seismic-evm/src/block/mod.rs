@@ -22,7 +22,6 @@ pub use receipt_builder::SeismicAlloyReceiptBuilder;
 use revm::{database::State, Inspector};
 use std::sync::Arc;
 pub mod receipt_builder;
-use alloy_consensus::transaction::Recovered;
 use alloy_evm::{
     block::{BlockValidationError, CommitChanges, ExecutableTx},
     FromTxWithEncoded, RecoveredTx, ToTxEnv,
@@ -125,28 +124,24 @@ where
     }
 }
 
-/// Wrapper that marks a transaction as having failed calldata decryption.
-///
-/// When converted to `SeismicTransaction<TxEnv>` via [`ToTxEnv`], the resulting
-/// transaction has `decryption_failed = true`, causing the handler to skip bytecode
-/// execution. Fee settlement still applies intrinsic gas and the applicable calldata gas floor.
-struct DecryptionFailed<T>(T);
+/// Keeps the signed transaction for receipts and intrinsic gas, and passes the
+/// decryption outcome separately to bytecode execution.
+struct DecryptedTx<T>(T, Option<alloy_primitives::Bytes>);
 
-impl<T> ToTxEnv<SeismicTransaction<TxEnv>> for DecryptionFailed<T>
-where
-    T: ToTxEnv<SeismicTransaction<TxEnv>>,
-{
+impl<T: ToTxEnv<SeismicTransaction<TxEnv>>> ToTxEnv<SeismicTransaction<TxEnv>> for DecryptedTx<T> {
     fn to_tx_env(&self) -> SeismicTransaction<TxEnv> {
         let mut tx = self.0.to_tx_env();
-        tx.decryption_failed = true;
-        // Zero value so revm's validation doesn't require the sender to cover
-        // a transfer amount that will never happen (execution is skipped).
-        tx.base.value = U256::ZERO;
+        if let Some(plaintext) = &self.1 {
+            tx.wire_input = Some(core::mem::replace(&mut tx.base.data, plaintext.clone()));
+        } else {
+            tx.decryption_failed = true;
+            tx.base.value = U256::ZERO;
+        }
         tx
     }
 }
 
-impl<T, Tx> RecoveredTx<Tx> for DecryptionFailed<T>
+impl<T, Tx> RecoveredTx<Tx> for DecryptedTx<T>
 where
     T: RecoveredTx<Tx>,
 {
@@ -284,24 +279,20 @@ where
             validate_tx_decryption_elements(receipt_tx, current_block, parent_hash, self.evm_mut())
                 .map_err(|error| error.into_block_error(tx_hash))?;
 
-            let signer = RecoveredTx::signer(&tx);
-            let tx_io_sk = self.selected_keys()?.keys.tx_io.secret_key();
-            match receipt_tx.plaintext_copy(tx_io_sk, *signer) {
-                Ok(plaintext_base) => {
-                    let recovered = Recovered::new_unchecked(plaintext_base, *signer);
-                    self.inner.execute_transaction_with_commit_condition(&recovered, f)?
-                }
-                Err(_) => {
-                    // Decryption failed: wrap in DecryptionFailed so the handler
-                    // skips bytecode execution and charges intrinsic gas (including
-                    // calldata cost). revm handles all gas accounting (sender debit,
-                    // coinbase credit, gas refund) natively.
-                    let recovered = Recovered::new_unchecked(receipt_tx.clone(), *signer);
-                    self.inner.execute_transaction_with_commit_condition(
-                        DecryptionFailed(&recovered),
-                        f,
-                    )?
-                }
+            if let Ok(elements) = receipt_tx.get_decryption_elements() {
+                let tx_io_sk = self.selected_keys()?.keys.tx_io.secret_key();
+                let signer = *RecoveredTx::signer(&tx);
+                let plaintext = receipt_tx
+                    .metadata(signer)
+                    .ok()
+                    .and_then(|metadata| {
+                        elements.decrypt_request(tx_io_sk, receipt_tx.input(), &metadata).ok()
+                    })
+                    .map(Into::into);
+                self.inner
+                    .execute_transaction_with_commit_condition(DecryptedTx(tx, plaintext), f)?
+            } else {
+                self.inner.execute_transaction_with_commit_condition(tx, f)?
             }
         };
 
