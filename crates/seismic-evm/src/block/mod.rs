@@ -431,7 +431,7 @@ where
 mod tests {
     use super::*;
     use crate::{CanonicalRotationView, PurposeKeys, RotationEntry, RotationSchedule};
-    use alloy_consensus::SignableTransaction;
+    use alloy_consensus::{transaction::Recovered, SignableTransaction};
     use alloy_evm::EvmEnv;
     use alloy_primitives::{
         aliases::U96, keccak256, Bytes, FlaggedStorage, Signature, TxKind, B256, U256,
@@ -455,7 +455,6 @@ mod tests {
     };
     use seismic_revm::SeismicSpecId;
 
-    use alloy_consensus::transaction::Recovered;
     use alloy_primitives::Address;
     use seismic_alloy_consensus::SeismicTxEnvelope;
 
@@ -492,15 +491,19 @@ mod tests {
                 GasPayment::Native,
                 GasPayment::Token(Address::repeat_byte(0x77)),
             ] {
-                let original =
-                    TxSeismic { value: U256::from(123), gas_payment, ..Default::default() };
+                let original = TxSeismic {
+                    value: U256::from(123),
+                    gas_payment,
+                    input: Bytes::from_static(b"signed-wire-ciphertext"),
+                    ..Default::default()
+                };
                 let signed = original.clone().into_signed(sig.clone());
                 let envelope = SeismicTxEnvelope::from(signed);
                 let hash = *envelope.tx_hash();
-                let wrapper = DecryptionFailed(Recovered::new_unchecked(
-                    envelope,
-                    Address::repeat_byte(0x11),
-                ));
+                let wrapper = DecryptedTx(
+                    Recovered::new_unchecked(envelope.clone(), Address::repeat_byte(0x11)),
+                    None,
+                );
                 let env = wrapper.to_tx_env();
                 let mut expected: SeismicTransaction<TxEnv> = wrapper.0.to_tx_env();
                 expected.decryption_failed = true;
@@ -508,6 +511,7 @@ mod tests {
                 assert_eq!(env, expected, "only execution value and the failure flag may change");
                 assert!(env.decryption_failed);
                 assert_eq!(env.base.value, U256::ZERO);
+                assert_eq!(env.wire_input, None);
                 assert_eq!(env.signature_gas, expected_sig_gas);
                 assert_eq!(env.gas_payment, alloy_evm::tx::gas_payment_to_env(gas_payment));
                 assert_eq!(env.tx_hash, hash);
@@ -520,6 +524,26 @@ mod tests {
                     &original,
                     "signed value, selector, and all metadata remain unchanged"
                 );
+
+                // Successful decryption swaps base.data to plaintext while keeping wire_input
+                // and preserving signature_gas, gas_payment, and tx_hash.
+                let decrypted_wrapper = DecryptedTx(
+                    Recovered::new_unchecked(envelope, Address::repeat_byte(0x11)),
+                    Some(Bytes::from_static(b"plain")),
+                );
+                let decrypted_env = decrypted_wrapper.to_tx_env();
+                assert!(!decrypted_env.decryption_failed);
+                assert_eq!(decrypted_env.base.data, Bytes::from_static(b"plain"));
+                assert_eq!(
+                    decrypted_env.wire_input,
+                    Some(Bytes::from_static(b"signed-wire-ciphertext"))
+                );
+                assert_eq!(decrypted_env.signature_gas, expected_sig_gas);
+                assert_eq!(
+                    decrypted_env.gas_payment,
+                    alloy_evm::tx::gas_payment_to_env(gas_payment)
+                );
+                assert_eq!(decrypted_env.tx_hash, hash);
             }
         }
     }
@@ -1354,9 +1378,13 @@ mod tests {
 
         let plaintext = "hello world";
         let tx_seismic = sample_seismic_tx(&setup, plaintext);
+        // The destination has no code. The Prague floor on signed ciphertext must match
+        // the receipt even though execution sees the shorter decrypted input.
+        let tokens: u64 = tx_seismic.input.iter().map(|b| if *b == 0 { 1 } else { 4 }).sum();
+        let expected = 21_000 + 10 * tokens + ML_DSA_65_SIGNATURE_GAS;
         let tx_envelope = get_tx_envelope(&setup, tx_seismic);
         let recovered = Recovered::new_unchecked(&tx_envelope, setup.signer);
-        executor.execute_transaction(recovered).unwrap();
+        assert_eq!(executor.execute_transaction(recovered).unwrap(), expected);
     }
 
     /// A Seismic tx whose freshness window has passed must surface as a *validation* error
