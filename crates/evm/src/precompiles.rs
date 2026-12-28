@@ -281,7 +281,10 @@ impl PrecompilesMap {
             };
 
             for (&addr, pc) in static_precompiles.inner().iter() {
-                dynamic.inner.insert(addr, DynPrecompile::from(*pc.precompile()));
+                dynamic.inner.insert(
+                    addr,
+                    DynPrecompile::from((pc.precompile_id().clone(), *pc.precompile())),
+                );
                 dynamic.addresses.insert(addr);
             }
 
@@ -797,6 +800,8 @@ mod tests {
             }
             _ => panic!("Expected dynamic precompiles"),
         };
+
+        assert_eq!(dyn_precompile.precompile_id(), &PrecompileId::Identity);
 
         let result = dyn_precompile
             .call(PrecompileInput {
