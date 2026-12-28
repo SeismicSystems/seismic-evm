@@ -254,3 +254,48 @@ fn block_executor_prague_gate_uses_seconds_and_preserves_the_part() {
         }
     }
 }
+
+#[test]
+fn beacon_root_precedes_block_history_in_both_pre_execution_paths() {
+    use alloy_evm::block::{OnStateHook, StateChangePreBlockSource::*, StateChangeSource};
+    use std::sync::mpsc;
+
+    for via_executor in [false, true] {
+        let mut state = State::builder().with_database(InMemoryDB::default()).build();
+        let mut evm = factory().create_evm(&mut state, env(PRAGUE_TIMESTAMP, 0));
+        evm.initialize_keys().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let hook: Box<dyn OnStateHook> = Box::new(move |source, _: &revm::state::EvmState| {
+            if let StateChangeSource::PreBlock(call) = source {
+                tx.send(call).unwrap();
+            }
+        });
+        let parent_beacon_block_root = Some(B256::with_last_byte(1));
+        if via_executor {
+            let ctx = EthBlockExecutionCtx {
+                parent_hash: B256::ZERO,
+                parent_beacon_block_root,
+                ommers: &[],
+                withdrawals: None,
+            };
+            let mut executor = EthBlockExecutor::new(
+                evm,
+                ctx,
+                EthSpec::mainnet(),
+                SeismicAlloyReceiptBuilder::default(),
+            );
+            executor.set_state_hook(Some(hook));
+            executor.apply_pre_execution_changes().unwrap();
+        } else {
+            let header = alloy_consensus::Header { parent_beacon_block_root, ..Default::default() };
+            SystemCaller::new(EthSpec::mainnet())
+                .with_state_hook(Some(hook))
+                .apply_pre_execution_changes(header, &mut evm)
+                .unwrap();
+        }
+        assert!(matches!(
+            rx.try_iter().collect::<Vec<_>>().as_slice(),
+            [BeaconRootContract, BlockHashesContract]
+        ));
+    }
+}

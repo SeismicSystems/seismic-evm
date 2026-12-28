@@ -801,6 +801,8 @@ mod tests {
             _ => panic!("Expected dynamic precompiles"),
         };
 
+        assert_eq!(dyn_precompile.precompile_id(), &PrecompileId::Identity);
+
         let result = dyn_precompile
             .call(PrecompileInput {
                 data: &test_input,
