@@ -84,7 +84,7 @@ alloy-sol-types = { git = "https://github.com/SeismicSystems/seismic-alloy-core.
 alloy-sol-type-parser = { git = "https://github.com/SeismicSystems/seismic-alloy-core.git", rev = "2f58fabc9542a836870f44df315508f30a2c704b" }
 
 # alloy
-seismic-alloy-consensus = { git = "https://github.com/SeismicSystems/seismic-alloy.git", rev = "8e9ad295c15af6b69ac94c45435998117cb39bfd" }
+seismic-alloy-consensus = { git = "https://github.com/SeismicSystems/seismic-alloy.git", rev = "0cb95caaa33f3198e9fa4754d5638b8c246980c2" }
 
 # revm
 revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "4bf6f10c3faaf34c3694e8a87989a64262c9b680" }

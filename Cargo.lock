@@ -3844,7 +3844,7 @@ dependencies = [
 [[package]]
 name = "seismic-alloy-consensus"
 version = "0.0.1"
-source = "git+https://github.com/SeismicSystems/seismic-alloy.git?rev=8e9ad295c15af6b69ac94c45435998117cb39bfd#8e9ad295c15af6b69ac94c45435998117cb39bfd"
+source = "git+https://github.com/SeismicSystems/seismic-alloy.git?rev=0cb95caaa33f3198e9fa4754d5638b8c246980c2#0cb95caaa33f3198e9fa4754d5638b8c246980c2"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
