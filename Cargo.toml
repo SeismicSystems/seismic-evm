@@ -72,7 +72,7 @@ serde_json = "1"
 
 [patch.crates-io]
 # enclave
-seismic-crypto = { git = "https://github.com/SeismicSystems/enclave.git", rev = "4b7a46d00073383b10851aa7739d79d0cdc85cec" }
+seismic-crypto = { git = "https://github.com/SeismicSystems/enclave.git", rev = "1e4465459842077b99799d04c7c340c9b6bdebab" }
 
 # alloy-core
 alloy-dyn-abi = { git = "https://github.com/SeismicSystems/seismic-alloy-core.git", rev = "994f7b3fbc4582c2e06a00d03c7f3fe476b1b7c7" }
@@ -84,9 +84,9 @@ alloy-sol-types = { git = "https://github.com/SeismicSystems/seismic-alloy-core.
 alloy-sol-type-parser = { git = "https://github.com/SeismicSystems/seismic-alloy-core.git", rev = "994f7b3fbc4582c2e06a00d03c7f3fe476b1b7c7" }
 
 # alloy
-seismic-alloy-consensus = { git = "https://github.com/SeismicSystems/seismic-alloy.git", rev = "d56ddd22e2f6da25e688747beefa000260adcaa1" }
+seismic-alloy-consensus = { git = "https://github.com/SeismicSystems/seismic-alloy.git", rev = "0e74199ece3bfe6634318d0c739783a74399a7fc" }
 
 # revm
-revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "1788289ebfa5fbb0387f2720dafa21abce93e7cf" }
-op-revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "1788289ebfa5fbb0387f2720dafa21abce93e7cf" }
-seismic-revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "1788289ebfa5fbb0387f2720dafa21abce93e7cf" }
+revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "503646810baa441206d085eebf048826fa29c5bf" }
+op-revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "503646810baa441206d085eebf048826fa29c5bf" }
+seismic-revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "503646810baa441206d085eebf048826fa29c5bf" }
