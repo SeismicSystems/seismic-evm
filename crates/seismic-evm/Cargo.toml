@@ -38,6 +38,7 @@ auto_impl.workspace = true
 secp256k1.workspace = true
 
 [dev-dependencies]
+seismic-crypto = { workspace = true, features = ["dev-keys"] }
 k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 
 [features]

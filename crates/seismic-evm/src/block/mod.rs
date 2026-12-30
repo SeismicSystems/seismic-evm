@@ -743,7 +743,7 @@ mod tests {
 
     fn sign_seismic_tx_pq(tx: &TxSeismic, signing_key: &TxSigningKey) -> SeismicSignature {
         let prehash = SignableTransaction::<SeismicSignature>::signature_hash(tx);
-        SeismicSignature::ml_dsa65_sign(signing_key, &prehash)
+        SeismicSignature::ml_dsa65_sign(signing_key, &prehash).unwrap()
     }
 
     fn sign_seismic_tx_ecdsa(tx: &TxSeismic, signing_key: &SigningKey) -> SeismicSignature {
@@ -773,14 +773,14 @@ mod tests {
     }
 
     fn setup_test<'a, DB: Database>(state: &mut State<DB>) -> SetupTest<'a> {
-        let signing_key = TxSignatureScheme::signing_key_from_seed(&[1; 32]);
+        let signing_key = TxSignatureScheme::signing_key_from_seed(&[1; 32]).unwrap();
         let signer = address_from_public_key(&TxSignatureScheme::public_key(&signing_key));
 
         let ecdsa_signing_key =
             SigningKey::from_bytes((&[0x11u8; 32]).into()).expect("valid ecdsa key");
         let ecdsa_signer = public_key_to_address(*ecdsa_signing_key.verifying_key());
 
-        let mock_keys = PurposeKeys::well_known();
+        let mock_keys = PurposeKeys::well_known().unwrap();
         let (encapsulated_key, shared_secret) =
             TxSeismicElements::encapsulate(mock_keys.tx_io.public_key()).unwrap();
         let keyring = Arc::new(PurposeKeyring::single_epoch(mock_keys.clone()));
@@ -1290,7 +1290,7 @@ mod tests {
                     .insert_epoch(
                         1,
                         PurposeKeys {
-                            tx_io: TxIoKeypair::from_seed(&[42; 64]),
+                            tx_io: TxIoKeypair::from_seed(&[42; 64]).unwrap(),
                             rng_ikm: seismic_crypto::RngIkm::from_bytes([42; 64]),
                         },
                     )
@@ -1626,7 +1626,7 @@ mod tests {
         let setup = setup_test(&mut state);
 
         // Epoch 1 (a fresh, valid keypair) activates at block 100.
-        let epoch1_tx_io = TxIoKeypair::from_seed(&[1; 64]);
+        let epoch1_tx_io = TxIoKeypair::from_seed(&[1; 64]).unwrap();
         setup
             .keyring
             .insert_epoch(
@@ -1740,7 +1740,8 @@ mod tests {
     fn test_txtype_precompile_via_factory() {
         fn probe(tx_type: u8, signed_read: bool, selector: &[u8]) -> U256 {
             let mut state = StateBuilder::new_with_database(InMemoryDB::default()).build();
-            let keyring = Arc::new(PurposeKeyring::single_epoch(PurposeKeys::well_known()));
+            let keyring =
+                Arc::new(PurposeKeyring::single_epoch(PurposeKeys::well_known().unwrap()));
             let evm_factory = SeismicEvmFactory::new(keyring);
             let mut evm = evm_factory.create_evm(
                 &mut state,
