@@ -41,6 +41,7 @@ secp256k1.workspace = true
 k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 
 [features]
+dev-keys = ["seismic-crypto/dev-keys"]
 default = ["std"]
 std = [
 	"alloy-primitives/std",

@@ -64,11 +64,12 @@ impl PurposeKeys {
     ///
     /// Which key source a node boots from is the node's decision; this is the
     /// value it gets when that decision is the well-known keys.
-    pub fn well_known() -> Self {
-        Self {
-            tx_io: seismic_crypto::pq::TxIoKeypair::well_known(),
+    #[cfg(any(test, feature = "dev-keys"))]
+    pub fn well_known() -> Result<Self, seismic_crypto::CryptoError> {
+        Ok(Self {
+            tx_io: seismic_crypto::pq::TxIoKeypair::well_known()?,
             rng_ikm: seismic_crypto::well_known_rng_ikm(),
-        }
+        })
     }
 }
 
