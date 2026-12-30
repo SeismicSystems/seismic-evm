@@ -147,7 +147,8 @@ fn test_dual_signature_transfer_gas_accounting() {
     let sig = SeismicSignature::ml_dsa65_sign(
         &setup.signing_key,
         &SignableTransaction::<SeismicSignature>::signature_hash(&eip2930_pq),
-    );
+    )
+    .unwrap();
     let env = SeismicTxEnvelope::from(eip2930_pq.into_signed(sig));
     let gas = executor.execute_transaction(Recovered::new_unchecked(&env, setup.signer)).unwrap();
     assert_eq!(gas, 21_000 + ML_DSA_65_SIGNATURE_GAS);
@@ -167,7 +168,8 @@ fn test_dual_signature_transfer_gas_accounting() {
     let sig = SeismicSignature::ml_dsa65_sign(
         &setup.signing_key,
         &SignableTransaction::<SeismicSignature>::signature_hash(&eip1559_pq),
-    );
+    )
+    .unwrap();
     let env = SeismicTxEnvelope::from(eip1559_pq.into_signed(sig));
     let gas = executor.execute_transaction(Recovered::new_unchecked(&env, setup.signer)).unwrap();
     assert_eq!(gas, 21_000 + ML_DSA_65_SIGNATURE_GAS);

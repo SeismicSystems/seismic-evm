@@ -539,7 +539,7 @@ mod tests {
     }
 
     fn test_keys(seed: u8) -> PurposeKeys {
-        let tx_io = TxIoKeypair::from_seed(&[seed; 64]);
+        let tx_io = TxIoKeypair::from_seed(&[seed; 64]).unwrap();
         PurposeKeys { tx_io, rng_ikm: seismic_crypto::RngIkm::from_bytes([seed; 64]) }
     }
 
