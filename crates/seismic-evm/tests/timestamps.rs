@@ -30,7 +30,10 @@ const CANCUN_TIMESTAMP: u64 = 1_710_338_135;
 const PRAGUE_TIMESTAMP: u64 = 1_746_612_311;
 
 fn factory() -> SeismicEvmFactory {
-    SeismicEvmFactory::new(Arc::new(PurposeKeyring::single_epoch(PurposeKeys::well_known())))
+    SeismicEvmFactory::new(Arc::new(PurposeKeyring::single_epoch(PurposeKeys {
+        tx_io: seismic_crypto::pq::TxIoKeypair::well_known().unwrap(),
+        rng_ikm: seismic_crypto::well_known_rng_ikm(),
+    })))
 }
 
 fn env(seconds: u64, part: u64) -> SeismicEvmEnv {
